@@ -1227,11 +1227,12 @@ public class DotLottiePlayer {
 
     @discardableResult
     public func stateMachineStop() -> Bool {
-        // Stopping polling schedules a discard, which also drops the events
-        // the core queues below when it restores the player's marker and
-        // autoplay.
         isStateMachineRunning = false
         updateEventPolling()
+        // Stopping restores the player's marker and autoplay, queuing events;
+        // this also covers a machine that was not running, where stopping
+        // polling scheduled no discard.
+        defer { scheduleUnconsumedEventDiscard() }
         guard let smPtr = stateMachinePtr else { return false }
         return dotlottie_state_machine_stop(smPtr) == Success
     }
