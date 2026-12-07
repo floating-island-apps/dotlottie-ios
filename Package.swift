@@ -29,7 +29,11 @@ let package = Package(
                 // WebGPU renderer (requires a `make apple WEBGPU=1` build)
                 // .target(name: "WgpuNative", condition: .when(platforms: [.iOS, .macOS])),
             ],
-            path: "Sources/DotLottie/"),
+            path: "Sources/DotLottie/",
+            // The watchOS slice of DotLottiePlayer is a static archive built from
+            // C++ (ThorVG); unlike the dynamic iOS framework it does not bring
+            // the C++ runtime along.
+            linkerSettings: [.linkedLibrary("c++", .when(platforms: [.watchOS]))]),
         .testTarget(
             name: "DotLottieTests",
             dependencies: ["DotLottie"],

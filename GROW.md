@@ -33,3 +33,13 @@ Draining also bounds the event queue: without the timer, events from `tick` and
 `render` would otherwise accumulate for the player's lifetime.
 
 This is a candidate to send upstream.
+
+### watchOS links the C++ runtime (`Package.swift`)
+
+The watchOS slices of `DotLottiePlayer.xcframework` are static archives of
+C++ code (ThorVG), while the iOS slices are dynamic frameworks that carry their
+own C++ runtime. Upstream's manifest declares no C++ library, so any watchOS
+target linking `DotLottie` fails with undefined `std::__1::` and `__cxa_*`
+symbols. The fork links `c++` on watchOS only.
+
+This is a candidate to send upstream.
