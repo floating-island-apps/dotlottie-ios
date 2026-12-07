@@ -29,8 +29,12 @@ caused them, instead of up to 16 ms later. A running state machine still polls
 on the timer, started by `stateMachineStart` and stopped by `stateMachineStop`,
 because its events can arise outside those calls.
 
-Draining also bounds the event queue: without the timer, events from `tick` and
-`render` would otherwise accumulate for the player's lifetime.
+The core keeps at most 16 pending player events and drops the oldest, so the
+queue cannot grow without the timer; draining after each call keeps callbacks
+current instead of replaying stale events to a later subscriber.
+
+`stateMachineStop` delivers the events stopping queues before it stops polling,
+and loading another state machine stops a running one's polling first.
 
 This is a candidate to send upstream.
 

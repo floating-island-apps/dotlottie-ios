@@ -1165,20 +1165,14 @@ public class DotLottiePlayer {
 
     public func stateMachineLoad(stateMachineId: String) -> Bool {
         guard let ptr = playerPtr else { return false }
-        if let smPtr = stateMachinePtr {
-            dotlottie_state_machine_release(smPtr)
-            stateMachinePtr = nil
-        }
+        releaseStateMachine()
         stateMachinePtr = stateMachineId.withCString { dotlottie_state_machine_load(ptr, $0) }
         return stateMachinePtr != nil
     }
 
     public func stateMachineLoadData(stateMachine: String) -> Bool {
         guard let ptr = playerPtr else { return false }
-        if let smPtr = stateMachinePtr {
-            dotlottie_state_machine_release(smPtr)
-            stateMachinePtr = nil
-        }
+        releaseStateMachine()
         var mutableBytes = [CChar](stateMachine.utf8CString)
         stateMachinePtr = mutableBytes.withUnsafeMutableBufferPointer { buffer in
             buffer.baseAddress.flatMap { dotlottie_state_machine_load_data(ptr, $0) }
@@ -1204,10 +1198,29 @@ public class DotLottiePlayer {
 
     @discardableResult
     public func stateMachineStop() -> Bool {
-        isStateMachineRunning = false
-        stopEventPolling()
+        defer {
+            isStateMachineRunning = false
+            stopEventPolling()
+        }
         guard let smPtr = stateMachinePtr else { return false }
-        return dotlottie_state_machine_stop(smPtr) == Success
+        let stopped = dotlottie_state_machine_stop(smPtr) == Success
+        // Deliver the events stopping queued while the machine still counts as
+        // running, so `pollEvents` reads the state machine's queue.
+        pollEvents()
+        return stopped
+    }
+
+    /// Releases the loaded state machine. A running one stops counting as
+    /// running, and its polling ends with it.
+    private func releaseStateMachine() {
+        guard let smPtr = stateMachinePtr else { return }
+        if isStateMachineRunning {
+            pollEvents()
+            isStateMachineRunning = false
+            stopEventPolling()
+        }
+        dotlottie_state_machine_release(smPtr)
+        stateMachinePtr = nil
     }
 
     public func stateMachinePostEvent(event: Event) {
