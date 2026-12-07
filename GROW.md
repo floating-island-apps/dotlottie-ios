@@ -22,18 +22,24 @@ off screen or in the background. Grow keeps many players alive at once (tab bar
 icons, avatars, watch faces of the app), so this costs CPU and battery on iOS
 and especially on watchOS.
 
-The fork polls only while something consumes events: from the first observer
-(`subscribe`, `stateMachineSubscribe`, `stateMachineInternalSubscribe`) or a
-started state machine, whose internal events open URLs, until the last observer
-unsubscribes and no state machine runs. While it polls, delivery is exactly
-upstream's: the same 16 ms timer, callbacks on the main run loop after the call
-that queued the event. The timer is added to `RunLoop.main` explicitly, so a
-state machine started off the main thread still polls.
+The fork polls only while something consumes events: a player observer
+(`subscribe`), or a running state machine, whose internal events open URLs and
+which is the only state in which state machine observers are called. While it
+polls, delivery is upstream's: the same 16 ms timer on the run loop of the
+thread that created the player, callbacks there after the call that queued the
+event. The timer is a `CFRunLoopTimer` added to that run loop explicitly, so a
+state machine started from another thread still polls on the player's thread.
 
-A player nobody listens to schedules no timer and drains nothing. The core
-keeps at most 16 pending player events and drops the oldest, so the queue stays
-bounded; a later first observer receives those pending events, as a subscriber
-right after `DotLottieAnimation.init` does upstream.
+A player nobody listens to schedules no timer. After each call that can queue
+events it schedules one discard on its run loop's next turn, which drops what
+nobody consumed, as upstream's always-on timer did within 16 ms. An observer
+subscribing in the same turn, such as right after a synchronous load, still
+receives that turn's events; one subscribing later never sees stale ones, such
+as an earlier run's `onComplete`.
+
+Loading another state machine while one runs releases, and so stops, the
+running one; the fork then stops treating a machine as running (upstream kept
+`isStateMachineRunning` set and ticked the new, unstarted machine).
 
 An earlier version (`0.18.0-grow.1`, `0.18.0-grow.2`) drained events
 synchronously after each call instead. Review found that this dropped `onLoad`

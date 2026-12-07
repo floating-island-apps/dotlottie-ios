@@ -8,7 +8,12 @@ final class EventPollingTests: XCTestCase {
     private final class RecordingObserver: Observer {
         var loads = 0
         var plays = 0
-        func onLoad() { loads += 1 }
+        var completions = 0
+        var loadThread: Thread?
+        func onLoad() {
+            loads += 1
+            loadThread = Thread.current
+        }
         func onLoadError() {}
         func onPlay() { plays += 1 }
         func onPause() {}
@@ -16,7 +21,7 @@ final class EventPollingTests: XCTestCase {
         func onFrame(frameNo: Float) {}
         func onRender(frameNo: Float) {}
         func onLoop(loopCount: UInt32) {}
-        func onComplete() {}
+        func onComplete() { completions += 1 }
     }
 
     private var buffer = [UInt32](repeating: 0, count: 64 * 64)
@@ -78,6 +83,77 @@ final class EventPollingTests: XCTestCase {
         XCTAssertEqual(observer.plays, 0, "delivered from the timer, as upstream")
         spin { observer.plays > 0 }
         XCTAssertEqual(observer.plays, 1)
+    }
+
+    /// Upstream drained events within 16 ms even with no observer, so an
+    /// observer subscribing later never saw an earlier run's `onComplete`.
+    func testLateFirstObserverDoesNotReceiveStaleEvents() {
+        let player = makeLoadedPlayer()
+        XCTAssertTrue(player.play())
+        for _ in 0..<200 { _ = player.tick(dt: 16) }
+        XCTAssertTrue(player.isComplete())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let observer = RecordingObserver()
+        player.subscribe(observer: observer)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(observer.loads, 0)
+        XCTAssertEqual(observer.completions, 0)
+    }
+
+    func testStateMachineObserversAloneDoNotPoll() {
+        final class StateObserver: StateMachineObserver {
+            func onTransition(previousState: String, newState: String) {}
+            func onStateEntered(enteringState: String) {}
+            func onStateExit(leavingState: String) {}
+        }
+        let player = makeLoadedPlayer()
+        XCTAssertTrue(player.stateMachineSubscribe(observer: StateObserver()))
+        XCTAssertFalse(player.isPollingEvents)
+    }
+
+    func testLoadingAnotherStateMachineEndsTheRunningOnesPolling() throws {
+        let player = makeLoadedPlayer()
+        try XCTSkipUnless(
+            player.stateMachineLoadData(stateMachine: Fixtures.minimalStateMachineJSON),
+            "Engine did not accept this state machine JSON – skipping"
+        )
+        XCTAssertTrue(player.stateMachineStart(openUrlPolicy: OpenUrlPolicy(requireUserInteraction: false)))
+        XCTAssertTrue(player.isPollingEvents)
+        _ = player.stateMachineLoadData(stateMachine: Fixtures.minimalStateMachineJSON)
+        XCTAssertFalse(player.isStateMachineRunning)
+        XCTAssertFalse(player.isPollingEvents)
+    }
+
+    /// As upstream, a player polls on the run loop of the thread that created
+    /// it, so a player owned by a background run-loop thread gets its
+    /// callbacks there and is never polled from main.
+    func testPlayerCreatedOnABackgroundRunLoopPollsThere() {
+        let loaded = expectation(description: "onLoad on the owning thread")
+        var callbackThread: Thread?
+        var ownerThread: Thread?
+        let thread = Thread {
+            ownerThread = Thread.current
+            var buffer = [UInt32](repeating: 0, count: 64 * 64)
+            let player = DotLottiePlayer(config: Config())
+            let observer = RecordingObserver()
+            buffer.withUnsafeMutableBufferPointer {
+                _ = player.setSoftwareTarget(buffer: $0.baseAddress!, width: 64, height: 64)
+            }
+            _ = player.loadAnimationData(animationData: Fixtures.minimalLottieJSON)
+            player.subscribe(observer: observer)
+            let deadline = Date().addingTimeInterval(1)
+            while observer.loads == 0, Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            callbackThread = observer.loadThread
+            player.unsubscribe(observer: observer)
+            loaded.fulfill()
+        }
+        thread.start()
+        wait(for: [loaded], timeout: 2)
+        XCTAssertNotNil(callbackThread)
+        XCTAssertTrue(callbackThread === ownerThread)
     }
 
     func testRunningStateMachinePollsUntilStopped() throws {

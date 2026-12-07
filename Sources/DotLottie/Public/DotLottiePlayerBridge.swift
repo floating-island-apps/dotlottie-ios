@@ -419,7 +419,11 @@ public class DotLottiePlayer {
     private var stateMachineObservers: [StateMachineObserver] = []
     private var stateMachineInternalObservers: [StateMachineInternalObserver] = []
 
-    private var eventPollTimer: Timer?
+    private var eventPollTimer: CFRunLoopTimer?
+    /// The run loop of the thread that created the player. Upstream polled
+    /// there; so does the fork, and it discards unconsumed events there too.
+    private let ownerRunLoop: CFRunLoop = CFRunLoopGetCurrent()
+    private var isDiscardScheduled = false
 
     private var assetResolverBoxes: [AssetResolverBox] = []
 
@@ -496,21 +500,25 @@ public class DotLottiePlayer {
     // MARK: - Loading
 
     public func loadAnimationData(animationData: String) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return animationData.withCString { dotlottie_load_animation_data(ptr, $0) == Success }
     }
 
     public func loadAnimationPath(animationPath: String) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return animationPath.withCString { dotlottie_load_animation_path(ptr, $0) == Success }
     }
 
     public func loadAnimation(animationId: String) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return animationId.withCString { dotlottie_load_animation(ptr, $0) == Success }
     }
 
     public func loadDotlottieData(fileData: Data) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return fileData.withUnsafeBytes { (bufferPtr: UnsafeRawBufferPointer) in
             guard let base = bufferPtr.baseAddress else { return false }
@@ -521,16 +529,19 @@ public class DotLottiePlayer {
     // MARK: - Playback
 
     public func play() -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_play(ptr) == Success
     }
 
     public func pause() -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_pause(ptr) == Success
     }
 
     public func stop() -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_stop(ptr) == Success
     }
@@ -538,6 +549,7 @@ public class DotLottiePlayer {
     /// Advances playback by `dt` **milliseconds** (mirrors `dotlottie_tick`'s
     /// contract) and reports whether a new frame was rendered.
     public func tick(dt: Float) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         var rendered: Bool = false
         if isStateMachineRunning, let smPtr = stateMachinePtr {
             dotlottie_state_machine_tick(smPtr, dt, &rendered)
@@ -548,11 +560,13 @@ public class DotLottiePlayer {
     }
 
     public func render() -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_render(ptr) == Success
     }
 
     public func setFrame(no: Float) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_set_frame(ptr, no) == Success
     }
@@ -719,6 +733,7 @@ public class DotLottiePlayer {
 
     @discardableResult
     public func setAutoplay(_ autoplay: Bool) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_set_autoplay(ptr, autoplay) == Success
     }
@@ -754,6 +769,7 @@ public class DotLottiePlayer {
 
     @discardableResult
     public func setMarker(_ marker: String?) -> Bool {
+        defer { scheduleUnconsumedEventDiscard() }
         guard let ptr = playerPtr else { return false }
         if let marker = marker, !marker.isEmpty {
             return marker.withCString { dotlottie_set_marker(ptr, $0) == Success }
@@ -774,6 +790,7 @@ public class DotLottiePlayer {
     }
 
     public func setConfig(config: Config) {
+        defer { scheduleUnconsumedEventDiscard() }
         applyConfig(config)
     }
 
@@ -1156,6 +1173,11 @@ public class DotLottiePlayer {
         if let smPtr = stateMachinePtr {
             dotlottie_state_machine_release(smPtr)
             stateMachinePtr = nil
+            // Releasing stops a running machine; stop treating it as running.
+            if isStateMachineRunning {
+                isStateMachineRunning = false
+                updateEventPolling()
+            }
         }
         stateMachinePtr = stateMachineId.withCString { dotlottie_state_machine_load(ptr, $0) }
         return stateMachinePtr != nil
@@ -1166,6 +1188,11 @@ public class DotLottiePlayer {
         if let smPtr = stateMachinePtr {
             dotlottie_state_machine_release(smPtr)
             stateMachinePtr = nil
+            // Releasing stops a running machine; stop treating it as running.
+            if isStateMachineRunning {
+                isStateMachineRunning = false
+                updateEventPolling()
+            }
         }
         var mutableBytes = [CChar](stateMachine.utf8CString)
         stateMachinePtr = mutableBytes.withUnsafeMutableBufferPointer { buffer in
@@ -1194,6 +1221,8 @@ public class DotLottiePlayer {
     public func stateMachineStop() -> Bool {
         isStateMachineRunning = false
         updateEventPolling()
+        // Stopping restores the player's marker and autoplay, queuing events.
+        defer { scheduleUnconsumedEventDiscard() }
         guard let smPtr = stateMachinePtr else { return false }
         return dotlottie_state_machine_stop(smPtr) == Success
     }
@@ -1364,28 +1393,24 @@ public class DotLottiePlayer {
     @discardableResult
     public func stateMachineSubscribe(observer: StateMachineObserver) -> Bool {
         stateMachineObservers.append(observer)
-        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineUnsubscribe(observer: StateMachineObserver) -> Bool {
         stateMachineObservers.removeAll { $0 === observer }
-        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineInternalSubscribe(observer: StateMachineInternalObserver) -> Bool {
         stateMachineInternalObservers.append(observer)
-        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineInternalUnsubscribe(observer: StateMachineInternalObserver) -> Bool {
         stateMachineInternalObservers.removeAll { $0 === observer }
-        updateEventPolling()
         return true
     }
 
@@ -1394,43 +1419,54 @@ public class DotLottiePlayer {
     /// Whether the event-polling timer is scheduled. For tests.
     var isPollingEvents: Bool { eventPollTimer != nil }
 
-    /// Polls only while something consumes events: an observer, or a running
-    /// state machine, whose internal events open URLs. A player nobody
-    /// listens to schedules no timer; the core keeps at most 16 pending
-    /// events meanwhile, dropping the oldest, and a later first observer
-    /// receives those.
+    /// Polls only while something consumes events: a player observer, or a
+    /// running state machine, the only state in which `pollEvents` reads the
+    /// state machine queues (its internal events open URLs).
     private func updateEventPolling() {
-        let consumesEvents = !observers.isEmpty
-            || !stateMachineObservers.isEmpty
-            || !stateMachineInternalObservers.isEmpty
-            || isStateMachineRunning
-        if consumesEvents {
+        if !observers.isEmpty || isStateMachineRunning {
             startEventPolling()
         } else {
             stopEventPolling()
         }
     }
 
-    /// Polls on the main run loop, whichever thread starts it, as upstream
-    /// does for players created on the main thread.
+    /// Upstream's 16 ms timer, on the run loop of the thread that created the
+    /// player, whichever thread starts it.
     private func startEventPolling() {
         guard eventPollTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.016, repeats: true) { [weak self] _ in
+        let timer = CFRunLoopTimerCreateWithHandler(
+            kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.016, 0.016, 0, 0
+        ) { [weak self] _ in
             self?.pollEvents()
         }
-        RunLoop.main.add(timer, forMode: .default)
+        CFRunLoopAddTimer(ownerRunLoop, timer, CFRunLoopMode.defaultMode)
         eventPollTimer = timer
     }
 
     private func stopEventPolling() {
         guard let timer = eventPollTimer else { return }
         eventPollTimer = nil
-        // A timer is invalidated on the thread whose run loop it is in.
-        if Thread.isMainThread {
-            timer.invalidate()
-        } else {
-            DispatchQueue.main.async { timer.invalidate() }
+        CFRunLoopTimerInvalidate(timer)
+    }
+
+    /// While nothing consumes events, drops them on the owner run loop's next
+    /// turn, as upstream's always-on timer did within 16 ms. An observer that
+    /// subscribes in the same turn, such as right after a synchronous load,
+    /// still receives that turn's events; a later one never sees stale ones.
+    private func scheduleUnconsumedEventDiscard() {
+        guard eventPollTimer == nil, !isDiscardScheduled else { return }
+        isDiscardScheduled = true
+        CFRunLoopPerformBlock(ownerRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            self?.discardUnconsumedEvents()
         }
+        CFRunLoopWakeUp(ownerRunLoop)
+    }
+
+    private func discardUnconsumedEvents() {
+        isDiscardScheduled = false
+        guard eventPollTimer == nil, let ptr = playerPtr else { return }
+        var event = dotlottieDotLottiePlayerEvent()
+        while dotlottie_poll_event(ptr, &event) == 1 {}
     }
 
     private func pollEvents() {
