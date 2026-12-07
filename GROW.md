@@ -30,12 +30,14 @@ thread that created the player, callbacks there after the call that queued the
 event. The timer is a `CFRunLoopTimer` added to that run loop explicitly, so a
 state machine started from another thread still polls on the player's thread.
 
-A player nobody listens to schedules no timer. After each call that can queue
-events it schedules one discard on its run loop's next turn, which drops what
-nobody consumed, as upstream's always-on timer did within 16 ms. An observer
-subscribing in the same turn, such as right after a synchronous load, still
-receives that turn's events; one subscribing later never sees stale ones, such
-as an earlier run's `onComplete`.
+A player nobody listens to keeps no timer running. After each call that can
+queue events, and whenever polling stops, it schedules one one-shot discard
+16 ms out on its run loop (at most one pending), which drops what nobody
+consumed: upstream's always-on timer drained within the same 16 ms. An observer
+subscribing within that window, such as right after a synchronous load or after
+a main-queue hop, still receives the pending events; one subscribing later never
+sees stale ones, such as an earlier run's `onComplete`. An idle player schedules
+nothing.
 
 Loading another state machine while one runs releases, and so stops, the
 running one; the fork then stops treating a machine as running (upstream kept

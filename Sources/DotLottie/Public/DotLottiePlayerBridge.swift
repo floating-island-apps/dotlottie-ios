@@ -423,7 +423,9 @@ public class DotLottiePlayer {
     /// The run loop of the thread that created the player. Upstream polled
     /// there; so does the fork, and it discards unconsumed events there too.
     private let ownerRunLoop: CFRunLoop = CFRunLoopGetCurrent()
-    private var isDiscardScheduled = false
+    /// A pending one-shot discard of unconsumed events; see
+    /// `scheduleUnconsumedEventDiscard()`.
+    private var discardTimer: CFRunLoopTimer?
 
     private var assetResolverBoxes: [AssetResolverBox] = []
 
@@ -470,6 +472,9 @@ public class DotLottiePlayer {
 
     deinit {
         stopEventPolling()
+        if let discardTimer {
+            CFRunLoopTimerInvalidate(discardTimer)
+        }
 
         if let smPtr = stateMachinePtr {
             dotlottie_state_machine_release(smPtr)
@@ -1213,16 +1218,20 @@ public class DotLottiePlayer {
         if result {
             isStateMachineRunning = true
             updateEventPolling()
+        } else {
+            // A failed start can leave the player's stop events queued.
+            scheduleUnconsumedEventDiscard()
         }
         return result
     }
 
     @discardableResult
     public func stateMachineStop() -> Bool {
+        // Stopping polling schedules a discard, which also drops the events
+        // the core queues below when it restores the player's marker and
+        // autoplay.
         isStateMachineRunning = false
         updateEventPolling()
-        // Stopping restores the player's marker and autoplay, queuing events.
-        defer { scheduleUnconsumedEventDiscard() }
         guard let smPtr = stateMachinePtr else { return false }
         return dotlottie_state_machine_stop(smPtr) == Success
     }
@@ -1425,8 +1434,10 @@ public class DotLottiePlayer {
     private func updateEventPolling() {
         if !observers.isEmpty || isStateMachineRunning {
             startEventPolling()
-        } else {
+        } else if eventPollTimer != nil {
             stopEventPolling()
+            // Whatever was queued since the timer's last fire is now unconsumed.
+            scheduleUnconsumedEventDiscard()
         }
     }
 
@@ -1449,21 +1460,24 @@ public class DotLottiePlayer {
         CFRunLoopTimerInvalidate(timer)
     }
 
-    /// While nothing consumes events, drops them on the owner run loop's next
-    /// turn, as upstream's always-on timer did within 16 ms. An observer that
-    /// subscribes in the same turn, such as right after a synchronous load,
-    /// still receives that turn's events; a later one never sees stale ones.
+    /// While nothing consumes events, drops them 16 ms later on the owner run
+    /// loop, the window upstream's always-on timer gave: an observer that
+    /// subscribes by then, even after a main-queue hop following a load,
+    /// receives the pending events, and a later one never sees stale ones.
+    /// At most one discard is pending; an idle player schedules none.
     private func scheduleUnconsumedEventDiscard() {
-        guard eventPollTimer == nil, !isDiscardScheduled else { return }
-        isDiscardScheduled = true
-        CFRunLoopPerformBlock(ownerRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+        guard eventPollTimer == nil, discardTimer == nil else { return }
+        let timer = CFRunLoopTimerCreateWithHandler(
+            kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.016, 0, 0, 0
+        ) { [weak self] _ in
             self?.discardUnconsumedEvents()
         }
-        CFRunLoopWakeUp(ownerRunLoop)
+        CFRunLoopAddTimer(ownerRunLoop, timer, CFRunLoopMode.commonModes)
+        discardTimer = timer
     }
 
     private func discardUnconsumedEvents() {
-        isDiscardScheduled = false
+        discardTimer = nil
         guard eventPollTimer == nil, let ptr = playerPtr else { return }
         var event = dotlottieDotLottiePlayerEvent()
         while dotlottie_poll_event(ptr, &event) == 1 {}

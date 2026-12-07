@@ -101,6 +101,38 @@ final class EventPollingTests: XCTestCase {
         XCTAssertEqual(observer.completions, 0)
     }
 
+    /// Upstream's timer gave a subscriber 16 ms after the load, enough for a
+    /// main-queue hop.
+    func testObserverSubscribedAfterAMainQueueHopReceivesTheLoad() {
+        let player = makeLoadedPlayer(autoplay: true)
+        let observer = RecordingObserver()
+        DispatchQueue.main.async {
+            player.subscribe(observer: observer)
+        }
+        spin { observer.loads > 0 && observer.plays > 0 }
+        XCTAssertEqual(observer.loads, 1)
+        XCTAssertEqual(observer.plays, 1)
+    }
+
+    func testLastUnsubscribeDiscardsWhatTheTimerHadNotDelivered() {
+        let player = makeLoadedPlayer()
+        let first = RecordingObserver()
+        player.subscribe(observer: first)
+        spin { first.loads > 0 }
+        XCTAssertTrue(player.play())
+        for _ in 0..<200 { _ = player.tick(dt: 16) }
+        XCTAssertTrue(player.isComplete())
+        // The timer has not fired since the completion was queued.
+        player.unsubscribe(observer: first)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        let second = RecordingObserver()
+        player.subscribe(observer: second)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(first.completions, 0)
+        XCTAssertEqual(second.completions, 0)
+    }
+
     func testStateMachineObserversAloneDoNotPoll() {
         final class StateObserver: StateMachineObserver {
             func onTransition(previousState: String, newState: String) {}
