@@ -426,10 +426,8 @@ public class DotLottiePlayer {
     public init(config: Config, threads: UInt32 = 0) {
         playerPtr = dotlottie_new_player(threads)
         applyConfig(config)
-        // Player events are drained right after the calls that queue them, so
-        // an idle player schedules no timer. Only a running state machine,
-        // whose events can arise outside those calls, polls (see
-        // `stateMachineStart`).
+        // Polling starts with the first observer or a running state machine;
+        // see `updateEventPolling()`.
     }
 
     public static func withThreads(config: Config, threads: UInt32) -> DotLottiePlayer {
@@ -498,25 +496,21 @@ public class DotLottiePlayer {
     // MARK: - Loading
 
     public func loadAnimationData(animationData: String) -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationData.withCString { dotlottie_load_animation_data(ptr, $0) == Success }
     }
 
     public func loadAnimationPath(animationPath: String) -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationPath.withCString { dotlottie_load_animation_path(ptr, $0) == Success }
     }
 
     public func loadAnimation(animationId: String) -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationId.withCString { dotlottie_load_animation(ptr, $0) == Success }
     }
 
     public func loadDotlottieData(fileData: Data) -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return fileData.withUnsafeBytes { (bufferPtr: UnsafeRawBufferPointer) in
             guard let base = bufferPtr.baseAddress else { return false }
@@ -527,19 +521,16 @@ public class DotLottiePlayer {
     // MARK: - Playback
 
     public func play() -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_play(ptr) == Success
     }
 
     public func pause() -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_pause(ptr) == Success
     }
 
     public func stop() -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_stop(ptr) == Success
     }
@@ -547,7 +538,6 @@ public class DotLottiePlayer {
     /// Advances playback by `dt` **milliseconds** (mirrors `dotlottie_tick`'s
     /// contract) and reports whether a new frame was rendered.
     public func tick(dt: Float) -> Bool {
-        defer { pollEvents() }
         var rendered: Bool = false
         if isStateMachineRunning, let smPtr = stateMachinePtr {
             dotlottie_state_machine_tick(smPtr, dt, &rendered)
@@ -558,13 +548,11 @@ public class DotLottiePlayer {
     }
 
     public func render() -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_render(ptr) == Success
     }
 
     public func setFrame(no: Float) -> Bool {
-        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_set_frame(ptr, no) == Success
     }
@@ -1165,14 +1153,20 @@ public class DotLottiePlayer {
 
     public func stateMachineLoad(stateMachineId: String) -> Bool {
         guard let ptr = playerPtr else { return false }
-        releaseStateMachine()
+        if let smPtr = stateMachinePtr {
+            dotlottie_state_machine_release(smPtr)
+            stateMachinePtr = nil
+        }
         stateMachinePtr = stateMachineId.withCString { dotlottie_state_machine_load(ptr, $0) }
         return stateMachinePtr != nil
     }
 
     public func stateMachineLoadData(stateMachine: String) -> Bool {
         guard let ptr = playerPtr else { return false }
-        releaseStateMachine()
+        if let smPtr = stateMachinePtr {
+            dotlottie_state_machine_release(smPtr)
+            stateMachinePtr = nil
+        }
         var mutableBytes = [CChar](stateMachine.utf8CString)
         stateMachinePtr = mutableBytes.withUnsafeMutableBufferPointer { buffer in
             buffer.baseAddress.flatMap { dotlottie_state_machine_load_data(ptr, $0) }
@@ -1191,36 +1185,17 @@ public class DotLottiePlayer {
         }
         if result {
             isStateMachineRunning = true
-            startEventPolling()
+            updateEventPolling()
         }
         return result
     }
 
     @discardableResult
     public func stateMachineStop() -> Bool {
-        defer {
-            isStateMachineRunning = false
-            stopEventPolling()
-        }
+        isStateMachineRunning = false
+        updateEventPolling()
         guard let smPtr = stateMachinePtr else { return false }
-        let stopped = dotlottie_state_machine_stop(smPtr) == Success
-        // Deliver the events stopping queued while the machine still counts as
-        // running, so `pollEvents` reads the state machine's queue.
-        pollEvents()
-        return stopped
-    }
-
-    /// Releases the loaded state machine. A running one stops counting as
-    /// running, and its polling ends with it.
-    private func releaseStateMachine() {
-        guard let smPtr = stateMachinePtr else { return }
-        if isStateMachineRunning {
-            pollEvents()
-            isStateMachineRunning = false
-            stopEventPolling()
-        }
-        dotlottie_state_machine_release(smPtr)
-        stateMachinePtr = nil
+        return dotlottie_state_machine_stop(smPtr) == Success
     }
 
     public func stateMachinePostEvent(event: Event) {
@@ -1378,60 +1353,100 @@ public class DotLottiePlayer {
 
     public func subscribe(observer: Observer) {
         observers.append(observer)
+        updateEventPolling()
     }
 
     public func unsubscribe(observer: Observer) {
         observers.removeAll { $0 === observer }
+        updateEventPolling()
     }
 
     @discardableResult
     public func stateMachineSubscribe(observer: StateMachineObserver) -> Bool {
         stateMachineObservers.append(observer)
+        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineUnsubscribe(observer: StateMachineObserver) -> Bool {
         stateMachineObservers.removeAll { $0 === observer }
+        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineInternalSubscribe(observer: StateMachineInternalObserver) -> Bool {
         stateMachineInternalObservers.append(observer)
+        updateEventPolling()
         return true
     }
 
     @discardableResult
     public func stateMachineInternalUnsubscribe(observer: StateMachineInternalObserver) -> Bool {
         stateMachineInternalObservers.removeAll { $0 === observer }
+        updateEventPolling()
         return true
     }
 
     // MARK: - Event Polling
 
-    private func startEventPolling() {
-        guard eventPollTimer == nil else { return }
-        eventPollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
-            self?.pollEvents()
+    /// Whether the event-polling timer is scheduled. For tests.
+    var isPollingEvents: Bool { eventPollTimer != nil }
+
+    /// Polls only while something consumes events: an observer, or a running
+    /// state machine, whose internal events open URLs. A player nobody
+    /// listens to schedules no timer; the core keeps at most 16 pending
+    /// events meanwhile, dropping the oldest, and a later first observer
+    /// receives those.
+    private func updateEventPolling() {
+        let consumesEvents = !observers.isEmpty
+            || !stateMachineObservers.isEmpty
+            || !stateMachineInternalObservers.isEmpty
+            || isStateMachineRunning
+        if consumesEvents {
+            startEventPolling()
+        } else {
+            stopEventPolling()
         }
     }
 
+    /// Polls on the main run loop, whichever thread starts it, as upstream
+    /// does for players created on the main thread.
+    private func startEventPolling() {
+        guard eventPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.016, repeats: true) { [weak self] _ in
+            self?.pollEvents()
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        eventPollTimer = timer
+    }
+
     private func stopEventPolling() {
-        eventPollTimer?.invalidate()
+        guard let timer = eventPollTimer else { return }
         eventPollTimer = nil
+        // A timer is invalidated on the thread whose run loop it is in.
+        if Thread.isMainThread {
+            timer.invalidate()
+        } else {
+            DispatchQueue.main.async { timer.invalidate() }
+        }
     }
 
     private func pollEvents() {
         guard playerPtr != nil else { return }
 
         if isStateMachineRunning, let smPtr = stateMachinePtr {
+            // An observer may release or replace the state machine from its
+            // callback; stop polling the released pointer.
             var smEvent = dotlottieStateMachineEvent()
-            while dotlottie_state_machine_poll_event(smPtr, &smEvent) == 1 {
+            while stateMachinePtr == smPtr,
+                  dotlottie_state_machine_poll_event(smPtr, &smEvent) == 1 {
                 handleStateMachineEvent(smEvent)
             }
             var internalEvent = dotlottieStateMachineInternalEvent()
-            while dotlottie_state_machine_poll_internal_event(smPtr, &internalEvent) == 1 {
+            while stateMachinePtr == smPtr,
+                  dotlottie_state_machine_poll_internal_event(smPtr, &internalEvent) == 1 {
                 handleStateMachineInternalEvent(internalEvent)
             }
         } else if let ptr = playerPtr {
@@ -1460,20 +1475,35 @@ public class DotLottiePlayer {
     }
 
     private func handleStateMachineEvent(_ event: dotlottieStateMachineEvent) {
+        // Copy the event's strings before any observer runs: they point into
+        // the state machine, which an observer may release from its callback.
+        enum Decoded {
+            case transition(previous: String, next: String)
+            case entered(String)
+            case exit(String)
+        }
+        let decoded: Decoded
+        switch event.event_type {
+        case StateMachineTransition:
+            decoded = .transition(
+                previous: event.data.transition.previous_state.map { String(cString: $0) } ?? "",
+                next: event.data.transition.new_state.map { String(cString: $0) } ?? ""
+            )
+        case StateMachineStateEntered:
+            decoded = .entered(event.data.state.state.map { String(cString: $0) } ?? "")
+        case StateMachineStateExit:
+            decoded = .exit(event.data.state.state.map { String(cString: $0) } ?? "")
+        default:
+            return
+        }
         for observer in stateMachineObservers {
-            switch event.event_type {
-            case StateMachineTransition:
-                let prev = event.data.transition.previous_state.map { String(cString: $0) } ?? ""
-                let next = event.data.transition.new_state.map { String(cString: $0) } ?? ""
-                observer.onTransition(previousState: prev, newState: next)
-            case StateMachineStateEntered:
-                let state = event.data.state.state.map { String(cString: $0) } ?? ""
+            switch decoded {
+            case let .transition(previous, next):
+                observer.onTransition(previousState: previous, newState: next)
+            case let .entered(state):
                 observer.onStateEntered(enteringState: state)
-            case StateMachineStateExit:
-                let state = event.data.state.state.map { String(cString: $0) } ?? ""
+            case let .exit(state):
                 observer.onStateExit(leavingState: state)
-            default:
-                break
             }
         }
     }
