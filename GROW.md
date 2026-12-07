@@ -1,0 +1,35 @@
+# Grow's fork of dotlottie-ios
+
+Fork of [LottieFiles/dotlottie-ios](https://github.com/LottieFiles/dotlottie-ios),
+maintained by Floating Island for the Grow iOS and watchOS apps.
+
+## Branches and tags
+
+- `main` mirrors upstream. Update it from `upstream/main`; never commit to it.
+- `grow` is upstream plus the changes below. Rebase it onto a new upstream
+  release to update.
+- Grow pins tags named `<upstream version>-grow.<n>`, cut from `grow`, for
+  example `0.18.0-grow.1` on upstream `v0.18.0`.
+
+## Changes from upstream
+
+### No idle event-polling timer (`DotLottiePlayer`)
+
+Upstream schedules a repeating 16 ms main-run-loop `Timer` in every
+`DotLottiePlayer.init` and keeps it until the player is deallocated, so each
+loaded animation wakes the main thread 60 times a second even while paused,
+off screen or in the background. Grow keeps many players alive at once (tab bar
+icons, avatars, watch faces of the app), so this costs CPU and battery on iOS
+and especially on watchOS.
+
+The fork drains the player's event queue right after each call that can queue
+events: `load*`, `play`, `pause`, `stop`, `tick`, `render` and `setFrame`.
+Observers therefore get their callbacks synchronously, during the call that
+caused them, instead of up to 16 ms later. A running state machine still polls
+on the timer, started by `stateMachineStart` and stopped by `stateMachineStop`,
+because its events can arise outside those calls.
+
+Draining also bounds the event queue: without the timer, events from `tick` and
+`render` would otherwise accumulate for the player's lifetime.
+
+This is a candidate to send upstream.

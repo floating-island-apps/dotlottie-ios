@@ -426,7 +426,10 @@ public class DotLottiePlayer {
     public init(config: Config, threads: UInt32 = 0) {
         playerPtr = dotlottie_new_player(threads)
         applyConfig(config)
-        startEventPolling()
+        // Player events are drained right after the calls that queue them, so
+        // an idle player schedules no timer. Only a running state machine,
+        // whose events can arise outside those calls, polls (see
+        // `stateMachineStart`).
     }
 
     public static func withThreads(config: Config, threads: UInt32) -> DotLottiePlayer {
@@ -495,21 +498,25 @@ public class DotLottiePlayer {
     // MARK: - Loading
 
     public func loadAnimationData(animationData: String) -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationData.withCString { dotlottie_load_animation_data(ptr, $0) == Success }
     }
 
     public func loadAnimationPath(animationPath: String) -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationPath.withCString { dotlottie_load_animation_path(ptr, $0) == Success }
     }
 
     public func loadAnimation(animationId: String) -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return animationId.withCString { dotlottie_load_animation(ptr, $0) == Success }
     }
 
     public func loadDotlottieData(fileData: Data) -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return fileData.withUnsafeBytes { (bufferPtr: UnsafeRawBufferPointer) in
             guard let base = bufferPtr.baseAddress else { return false }
@@ -520,16 +527,19 @@ public class DotLottiePlayer {
     // MARK: - Playback
 
     public func play() -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_play(ptr) == Success
     }
 
     public func pause() -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_pause(ptr) == Success
     }
 
     public func stop() -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_stop(ptr) == Success
     }
@@ -537,6 +547,7 @@ public class DotLottiePlayer {
     /// Advances playback by `dt` **milliseconds** (mirrors `dotlottie_tick`'s
     /// contract) and reports whether a new frame was rendered.
     public func tick(dt: Float) -> Bool {
+        defer { pollEvents() }
         var rendered: Bool = false
         if isStateMachineRunning, let smPtr = stateMachinePtr {
             dotlottie_state_machine_tick(smPtr, dt, &rendered)
@@ -547,11 +558,13 @@ public class DotLottiePlayer {
     }
 
     public func render() -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_render(ptr) == Success
     }
 
     public func setFrame(no: Float) -> Bool {
+        defer { pollEvents() }
         guard let ptr = playerPtr else { return false }
         return dotlottie_set_frame(ptr, no) == Success
     }
@@ -1182,13 +1195,17 @@ public class DotLottiePlayer {
         } else {
             result = whitelistStr.withCString { dotlottie_state_machine_start(smPtr, $0, openUrlPolicy.requireUserInteraction) == Success }
         }
-        if result { isStateMachineRunning = true }
+        if result {
+            isStateMachineRunning = true
+            startEventPolling()
+        }
         return result
     }
 
     @discardableResult
     public func stateMachineStop() -> Bool {
         isStateMachineRunning = false
+        stopEventPolling()
         guard let smPtr = stateMachinePtr else { return false }
         return dotlottie_state_machine_stop(smPtr) == Success
     }
@@ -1381,6 +1398,7 @@ public class DotLottiePlayer {
     // MARK: - Event Polling
 
     private func startEventPolling() {
+        guard eventPollTimer == nil else { return }
         eventPollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
             self?.pollEvents()
         }
